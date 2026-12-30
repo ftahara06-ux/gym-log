@@ -1,5 +1,5 @@
 'use strict';
-const VER = '0.5.0'; // 更新したら sw.js の CACHE も同じ番号に上げる
+const VER = '0.6.0'; // 更新したら sw.js の CACHE も同じ番号に上げる
 const KEY = 'gymlog.v1';
 
 // ---------- 共通 ----------
@@ -11,6 +11,7 @@ const pad = (n) => String(n).padStart(2, '0');
 const dkey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const dlabel = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}（${'日月火水木金土'[d.getDay()]}）`; };
 const daysAgo = (t) => Math.round((new Date(dkey(Date.now()) + 'T00:00') - new Date(dkey(t) + 'T00:00')) / 864e5);
+const inDays = (t, n) => { const d = daysAgo(t); return d >= 0 && d < n; }; // 今日を含む直近 n 日か（未来の日付は含めない）
 const agoText = (t) => { const n = daysAgo(t); return n <= 0 ? '今日' : n === 1 ? '昨日' : `${n}日前`; };
 const round = (n) => Math.round(n * 100) / 100;
 
@@ -19,6 +20,7 @@ const blank = () => ({
   v: 1,
   set: { goal: 'size', level: 'beg', freq: "low", rule: 2, time: 60, split: 'auto', parts: ['chest'], cardio: 0 },
   custom: [], ex: {}, menus: [], sessions: [], cur: null, draft: null,
+  buf: null,           // 修正している過去の記録の写し（「完了」を押すまで元の記録は変えない）
   past: null,          // 追加している途中の過去の記録（完了するまで sessions に入れない）
   bk: 0, bkLater: 0,   // 最後にバックアップした日時、「あとで」を押した日時
 });
@@ -64,7 +66,7 @@ const doneSets = (it) => it.sets.filter((s) => s.done);
 function logsOf(id, exceptId) {
   return D.sessions.filter((s) => s.id !== exceptId && s.items.some((i) => i.ex === id && doneSets(i).length))
     .sort((a, b) => b.start - a.start)
-    .map((s) => { const its = s.items.filter((i) => i.ex === id); return { s, sets: its.flatMap(doneSets), plan: its.reduce((a, i) => a + (i.plan || 0), 0) }; });
+    .map((s) => { const its = s.items.filter((i) => i.ex === id); return { s, sets: its.flatMap(doneSets), plan: its.reduce((a, i) => a + (i.plan || 0), 0), lo: its[0].lo || 0, hi: its[0].hi || 0 }; });
 }
 // a が b より良い記録か。自重の種目は、加重の重さ→回数の順に比べる（重さと回数を混ぜて比べない）
 function beats(ex, a, b) {
@@ -91,10 +93,26 @@ const setText = (ex, s) => {
 };
 
 // 前回の記録から、今日の重さと回数の目安を出す
+// 目的を変えて目標の回数が変わった時に、前回の記録から今日の重さを計算し直す
+// 推定の最大重量（重さ×(1＋回数÷30)）を使い、安全のため5%軽くして、切り捨てる
+function convert(ex, last, lo) {
+  const top = last.sets.reduce((b, x) => { const e = (x.w || 0) * (1 + (x.r || 0) / 30); return !b || e > b.e ? { e, w: x.w || 0, r: x.r || 0 } : b; }, null);
+  const raw = top.e / (1 + lo / 30) * 0.95; const st = stepOf(ex, raw);
+  return { w: Math.max(0, round(Math.floor(raw / st + 1e-6) * st)), from: `${top.w}kg×${top.r}${unitOf(ex)}` };
+}
 function suggest(ex, lo, hi, before) {
   const last = logsOf(ex.id).find((l) => !before || l.s.start < before);
   if (!last) return { w: ex.kind === 'bw' ? 0 : null, r: lo, msg: ex.kind === 'bw' ? 'はじめての種目です' : 'はじめての種目です。余裕のある軽めの重さから始めましょう' };
   const as = ex.kind === 'assist';
+  if (last.lo && (last.lo !== lo || last.hi !== hi)) {
+    if (ex.kind === 'w') {
+      const c = convert(ex, last, lo);
+      return c.w > 0 ? { w: c.w, r: lo, msg: `目標の回数が変わったので、前回の${c.from}から計算した重さです。きつければ下げてください` } : { w: null, r: lo, msg: '目標の回数が変わりました。余裕のある軽めの重さから始めましょう' };
+    }
+    // 補助つきと自重の種目は体重が分からず計算できない。回数が増える時は楽な側にそろえる
+    const rs = Math.min(...last.sets.map((s) => s.r || 0)); const ws0 = last.sets.map((s) => s.w || 0);
+    if (rs < lo) return as ? { w: round(Math.max(...ws0) + stepOf(ex, 0) * 2), r: lo, msg: '目標の回数が増えたので、補助を増やしました。きつければさらに増やしてください' } : { w: 0, r: ex.unit === 'sec' ? lo : Math.max(1, Math.min(lo, rs + 1)), msg: '目標の回数が増えました。重りなしで、できる回数から始めましょう' };
+  }
   const ok = last.sets.filter((s) => s.r >= lo);
   const ws = (ok.length ? ok : last.sets).map((s) => s.w || 0);
   // 目標の回数に届いたセットがあれば、その中で一番きつい重さ。なければ、一番楽な重さ
@@ -103,11 +121,13 @@ function suggest(ex, lo, hi, before) {
   const at = last.sets.filter((s) => (s.w || 0) === w);
   const minR = Math.min(...at.map((s) => s.r));
   const up = ex.unit === 'sec' ? 5 : 1;
-  // 重くする条件：予定したセットを全部行い、全セットで上限の回数に届き、最後まで重さを落としていない
-  // （最初に軽いアップのセットがあるのは構わない）
-  const full = last.plan ? last.sets.length >= last.plan : last.sets.length >= 2;
+  // 本番のセット：一番きつい重さに初めて達したところから後ろ。それより前はアップとみなし、回数を問わない
+  const work = last.sets.slice(last.sets.findIndex((s) => (s.w || 0) === w));
+  // 重くする条件：予定したセットを全部行い、本番が2セット以上（1セットの予定なら1）あり、
+  // 本番の全セットで上限の回数に届き、最後まで重さを落としていない
+  const full = (last.plan ? last.sets.length >= last.plan : last.sets.length >= 2) && (work.length >= 2 || last.plan === 1);
   const kept = (last.sets[last.sets.length - 1].w || 0) === w;
-  if (full && kept && last.sets.every((s) => s.r >= hi)) {
+  if (full && kept && work.every((s) => s.r >= hi)) {
     if (ex.kind === 'bw' && w === 0) return { w, r: minR + up, msg: `前回 ${minR}${unitOf(ex)}をクリア。今日は${up}${unitOf(ex)}増やしましょう` };
     if (as && w === 0) return { w, r: minR + up, msg: '補助なしでクリア。回数を増やしましょう' };
     const st = stepOf(ex, w);
@@ -126,6 +146,7 @@ function toItem(m, before) {
 }
 function startSession(name, items) {
   if (D.cur) { toast('トレーニング中の記録があります。先に終了してください'); go('today'); return; }
+  if (D.buf) { editId = D.buf.id; toast('修正中の記録があります。先に「完了」か「修正をやめる」を押してください', 4500); go('today'); return; }
   D.cur = { id: uid(), start: Date.now(), end: null, name, items: items.map((i) => toItem(i)) };
   openIdx = 0; openSet = null; editId = null; save(); unlockAudio(); wake(); go('today');
 }
@@ -133,12 +154,12 @@ function startSession(name, items) {
 // ---------- 画面の状態 ----------
 let tab = 'today';
 let openIdx = 0;      // 開いている種目
-let editId = null;    // 修正中の過去の記録
+let editId = !D.cur && D.buf ? D.buf.id : null; // 修正中の過去の記録（開き直しても続きから）
 let exPart = 'all';
 let calMonth = null;
 let openSet = null;   // 大きく開いているセット（null の時は、まだ終わっていない最初のセット）
 let timer = (D.cur && D.cur.rest) || null; // { end, total, rung }。アプリを開き直しても続くように D.cur にも入れる
-const S = () => (editId ? (D.past && D.past.id === editId ? D.past : D.sessions.find((s) => s.id === editId)) : D.cur);
+const S = () => (editId ? (D.past && D.past.id === editId ? D.past : D.buf && D.buf.id === editId ? D.buf : null) : D.cur);
 
 function go(t) { if (t !== tab) query = ''; tab = t; closeSheet(); render(); window.scrollTo(0, 0); }
 const onScroll = () => $("#bar").classList.toggle("show", window.scrollY > 48);
@@ -154,6 +175,12 @@ function render() {
   showPill($("#main")); applyFind($("#main")); onScroll();
 }
 
+// 開いた種目が、上のバーや下のタイマーに隠れていたら見える位置まで動かす
+function showOpen() {
+  const el = $('#main .item.open'); if (!el) return;
+  const r = el.getBoundingClientRect(); const dock = document.body.classList.contains('resting') ? 150 : 90;
+  if (r.top < 56 || r.bottom > window.innerHeight - dock) window.scrollTo({ top: Math.max(0, r.top + window.scrollY - 66), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
 let toastT;
 function toast(m, ms = 2800) { const t = $("#toast"); t.textContent = m; t.classList.remove("hidden"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add("hidden"), ms); }
 
@@ -167,7 +194,10 @@ function beep() {
 }
 async function wake() { try { if (D.cur && navigator.wakeLock && document.visibilityState === 'visible') lock = await navigator.wakeLock.request('screen'); } catch (e) { /* 対応していない端末 */ } }
 function unwake() { if (lock) { lock.release().catch(() => {}); lock = null; } }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wake(); tick(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wake(); resumeAudio(); tick(); } });
+// 別のアプリから戻ると音が止められていることがあるので、戻った時と画面に触れた時に再開を試す
+function resumeAudio() { if (ac && ac.state !== 'running') { try { ac.resume().catch(() => {}); } catch (e) { /* 再開できない端末 */ } } }
+document.addEventListener('pointerdown', resumeAudio, { passive: true });
 function keepRest() { if (D.cur) { if (timer) D.cur.rest = timer; else delete D.cur.rest; save(); } }
 function startRest(sec) { if (sec > 0) { timer = { end: Date.now() + sec * 1000, total: sec * 1000 }; keepRest(); tick(); } }
 function stopRest() { timer = null; keepRest(); tick(); }
@@ -281,9 +311,9 @@ const ACT = {
     const m = addTo(d.id); const it = pickFor.to === 'draft' ? m : toItem(m, editId ? s.start : null);
     if (pickFor.swap != null) s.items[pickFor.swap] = it; else s.items.push(it);
     if (pickFor.to === 'session') { openIdx = pickFor.swap ?? s.items.length - 1; openSet = null; }
-    query = ''; save(); closeSheet(); render();
+    query = ''; save(); closeSheet(); render(); if (pickFor.to === 'session') showOpen();
   },
-  toggle: (d) => { openIdx = openIdx === +d.i ? -1 : +d.i; openSet = null; render(); },
+  toggle: (d) => { openIdx = openIdx === +d.i ? -1 : +d.i; openSet = null; render(); showOpen(); },
   selSet: (d) => { openSet = +d.j; render(); },
   adj: (d) => {
     const it = S().items[d.i]; const x = it.sets[d.j]; const ex = getEx(it.ex, it.name); const v = x[d.f] ?? 0;
@@ -300,10 +330,10 @@ const ACT = {
       const past = logsOf(it.ex);
       if (past.length && beats(ex, x, bestOf(ex, past.concat({ sets: doneSets(it) })))) toast(`自己ベスト更新！ ${setText(ex, x)}`, 4000);
     }
-    x.done = true; openSet = null;
+    x.done = true; openSet = null; const was = openIdx;
     if (it.sets.every((y) => y.done)) { const nx = s.items.findIndex((y) => y.sets.some((z) => !z.done)); if (nx >= 0) openIdx = nx; }
     if (!editId) { if (s.items.some((y) => y.sets.some((z) => !z.done))) startRest(it.rest); else stopRest(); }
-    save(); render();
+    save(); render(); if (openIdx !== was) showOpen();
   },
   addSet: (d) => { const a = S().items[d.i].sets; const l = a[a.length - 1]; a.push(l ? { ...l, done: false } : { w: null, r: null, done: false }); openSet = null; save(); render(); },
   rmSet: (d) => { const a = S().items[d.i].sets; if (a.length <= 1) return toast('種目ごと外す時は「その他」から行ってください'); if (a[a.length - 1].done && !confirm('完了したセットを消しますか？')) return; a.pop(); const it = S().items[d.i]; if (it.plan > a.length) it.plan = a.length; openSet = null; save(); render(); },
@@ -320,26 +350,36 @@ const ACT = {
     toast(`おつかれさまでした。${n}セットを記録しました`, 4000);
   },
   discard: () => { if (confirm('このトレーニングを記録せずにやめますか？ 入力した内容は消えます。')) { D.cur = null; stopRest(); unwake(); save(); render(); } },
-  edit: (d) => { editId = d.id; openIdx = -1; openSet = null; go('today'); },
+  edit: (d) => {
+    if (D.cur) return toast('トレーニング中です。終了してから修正してください', 4000);
+    if (!(D.past && D.past.id === d.id)) { const s = D.sessions.find((x) => x.id === d.id); if (!s) return; D.buf = clone(s); save(); }
+    editId = d.id; openIdx = -1; openSet = null; go('today');
+  },
+  cancelEdit: () => {
+    const o = D.sessions.find((x) => D.buf && x.id === D.buf.id);
+    if (JSON.stringify(o) !== JSON.stringify(D.buf) && !confirm('変更した内容を取り消して、元の記録に戻しますか？')) return;
+    D.buf = null; editId = null; openIdx = 0; openSet = null; save(); go('hist');
+  },
   endEdit: () => {
     const s = S(); const isNew = s === D.past;
     if (!hasDone(s)) {
       if (!confirm(isNew ? '完了したセットがないため、保存せずに閉じます。よろしいですか？' : '完了したセットがないため、この記録は削除されます。よろしいですか？')) return;
-      D.sessions = D.sessions.filter((x) => x !== s);
+      D.sessions = D.sessions.filter((x) => x.id !== s.id);
     } else {
       if (s.items.some((i) => i.sets.some((x) => !x.done)) && !confirm('完了していないセットは消えます。よろしいですか？')) return;
-      trimSession(s); if (isNew) D.sessions.push(s);
+      trimSession(s); if (isNew) D.sessions.push(s); else D.sessions = D.sessions.map((x) => (x.id === s.id ? s : x));
     }
-    if (isNew) D.past = null;
+    if (isNew) D.past = null; else D.buf = null;
     editId = null; openIdx = 0; openSet = null; save(); go('hist');
   },
   delSession: () => {
     const isNew = S() === D.past;
     if (!confirm(isNew ? '記録の追加をやめますか？ 入力した内容は消えます。' : 'この記録を削除しますか？ 元に戻せません。')) return;
-    if (isNew) D.past = null; else D.sessions = D.sessions.filter((x) => x.id !== editId);
+    if (isNew) D.past = null; else { D.sessions = D.sessions.filter((x) => x.id !== editId); D.buf = null; }
     editId = null; openIdx = 0; openSet = null; save(); go('hist');
   },
   addPast: () => { 
+    if (D.cur) return toast('トレーニング中です。終了してから追加してください', 4000);
     // 「完了」を押すまでは D.past に置き、回数やカレンダーに数えない
     if (!D.past) { const t = new Date(); t.setDate(t.getDate() - 1); t.setHours(12, 0, 0, 0); D.past = { id: uid(), start: +t, end: null, name: 'トレーニング', items: [] }; save(); }
     ACT.edit({ id: D.past.id });
@@ -363,7 +403,7 @@ const ACT = {
   addEx: () => { const n = $('#nxName').value.trim(); if (!n) return toast('種目名を入れてください'); const p = $('#nxPart').value; D.custom.push(mkCustom('u_' + uid(), n, p, $('#nxEq').value.trim(), $('#nxKind').value)); exPart = p; save(); closeSheet(); render(); toast('追加しました'); },
   delEx: (d) => {
     const used = (a) => a && a.items.some((i) => i.ex === d.id);
-    if (used(D.cur) || D.sessions.some(used)) return toast('記録がある種目は削除できません。「メニューの自動作成に出さない」を使ってください', 4500);
+    if (used(D.cur) || used(D.past) || used(D.buf) || D.sessions.some(used)) return toast('記録がある種目は削除できません。「メニューの自動作成に出さない」を使ってください', 4500);
     if (!confirm('この種目を削除しますか？')) return;
     D.custom = D.custom.filter((c) => c.id !== d.id); D.menus.concat(D.draft || []).forEach((m) => { m.items = m.items.filter((i) => i.ex !== d.id); }); delete D.ex[d.id]; save(); closeSheet(); render();
   },
@@ -389,7 +429,7 @@ function upEx(id, k, v) { const o = { ...exSet(id) }; if (v) o[k] = v; else dele
 const CH = {
   opt: (el) => ACT.opt({ k: el.dataset.k, v: el.value }),
   val: (el) => { const d = el.dataset; const v = el.value === '' ? null : Math.min(9999, Math.max(0, round(+el.value))); setVal(S().items[d.i], +d.j, d.f, d.f === 'r' && v != null ? Math.round(v) : v); save(); setTimeout(() => { if (!document.activeElement || document.activeElement.dataset.ch !== 'val') render(); }, 150); },
-  sdate: (el) => { if (!el.value) return; const s = S(); const o = new Date(s.start); const [y, m, d] = el.value.split('-').map(Number); const n = +new Date(y, m - 1, d, o.getHours(), o.getMinutes()); if (s.end) s.end += n - s.start; s.start = n; save(); render(); },
+  sdate: (el) => { if (!el.value) return; if (el.value > dkey(Date.now())) { toast('未来の日付は選べません'); render(); return; } const s = S(); const o = new Date(s.start); const [y, m, d] = el.value.split('-').map(Number); const n = +new Date(y, m - 1, d, o.getHours(), o.getMinutes()); if (s.end) s.end += n - s.start; s.start = n; save(); render(); },
   sname: (el) => { S().name = el.value.trim() || 'トレーニング'; save(); },
   memo: (el) => upEx(el.dataset.id, 'memo', el.value.trim()),
   step: (el) => upEx(el.dataset.id, 'step', Math.max(0, +el.value) || null),

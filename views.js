@@ -35,7 +35,7 @@ function vToday() {
   if (s) return vWork(s);
   const now = new Date();
   const due = backupDue();
-  const wk = D.sessions.filter((x) => daysAgo(x.start) < 7);
+  const wk = D.sessions.filter((x) => inDays(x.start, 7));
   const sets = wk.reduce((a, x) => a + x.items.filter((i) => getEx(i.ex, i.name).part !== 'cardio').reduce((c, i) => c + doneSets(i).length, 0), 0);
   const last = D.sessions.slice().sort((a, b) => b.start - a.start)[0];
   const hit = new Set(wk.map((x) => dkey(x.start)));
@@ -66,6 +66,7 @@ function vWork(s) {
   ${s.items.map((it, i) => vItem(it, i, s)).join('') || '<p class="empty">「種目を追加」から、行う種目を選んでください。</p>'}
   <div class="card grp"><button class="cell act" data-act="pickEx" data-for="session">種目を追加</button></div>
   ${ed ? '' : '<button class="btn fill last" data-act="finish">トレーニングを終了して保存</button>'}
+  ${ed && s !== D.past ? '<div class="card grp"><button class="cell act" data-act="cancelEdit">修正をやめる（元の記録に戻す）</button></div>' : ''}
   <div class="card grp"><button class="cell act red" data-act="${ed ? `delSession">${s === D.past ? '追加をやめる' : 'この記録を削除'}` : 'discard">記録せずにやめる'}</button></div>`;
 }
 const elapsed = (s) => { const m = Math.max(0, Math.floor((Date.now() - s.start) / 60000)); return m >= 60 ? `${Math.floor(m / 60)}時間${m % 60}分` : `${m}分`; };
@@ -120,6 +121,7 @@ function vDraft(d) {
   const no = d.items.length ? '' : 'disabled';
   return `<div id="draft"><div class="dhead"><div><h2>${esc(d.name)}</h2><span class="mut">${d.items.length}種目・約${menuMin(d.items)}分</span></div><button class="cap" data-act="startDraft" ${no}>始める</button></div>
     <div class="card">${d.items.map((m, i) => { const e = getEx(m.ex); return cell(`data-act="draftItem" data-i="${i}"`, nameOf(e), `<strong>${e.part === 'cardio' ? `${m.min}分` : `${m.n} × ${m.lo}〜${m.hi}${unitOf(e)}`}</strong>　${shortPart(e.part)}`, "", true, figIcon(e)); }).join('')}<button class="cell act" data-act="pickEx" data-for="draft">種目を追加</button></div>
+    ${d.short ? '<p class="foot">1回にこれ以上増やしても効果が小さいため、選んだ時間より短めにしています。</p>' : ''}
     <p class="foot">各セットは、あと2〜3回できそうなところで終えるのが目安です。時間には、最初の準備5分と休憩を含みます。種目を押すと変更できます。</p>
     <button class="btn fill" data-act="startDraft" ${no}>このメニューで始める</button>
     <div class="pair"><button class="btn tint" data-act="regen">別の案</button><button class="btn tint" data-act="saveMenu" ${no}>保存</button></div></div>`;
@@ -182,7 +184,7 @@ function vHist() {
   const days = new Set(list.map((s) => new Date(s.start).getDate()));
   const isNow = yy === now.getFullYear() && mm === now.getMonth();
   const wk = {};
-  D.sessions.filter((s) => daysAgo(s.start) < 7).forEach((s) => s.items.forEach((i) => { const e = getEx(i.ex, i.name); if (e.part !== 'cardio') Object.entries(partLoad(e)).forEach(([p, c]) => { wk[p] = (wk[p] || 0) + doneSets(i).length * c; }); }));
+  D.sessions.filter((s) => inDays(s.start, 7)).forEach((s) => s.items.forEach((i) => { const e = getEx(i.ex, i.name); if (e.part !== 'cardio') Object.entries(partLoad(e)).forEach(([p, c]) => { wk[p] = (wk[p] || 0) + doneSets(i).length * c; }); }));
   const mx = Math.max(10, ...STRENGTH_PARTS.map((p) => wk[p] || 0));
   return `<h1>履歴</h1>
   <section class="card pad"><div class="calh"><b>${yy}年${mm + 1}月</b><span><button data-act="cal" data-d="-1" aria-label="前の月" class="prev">${CHEV}</button><button data-act="cal" data-d="1" aria-label="次の月" ${isNow ? 'disabled' : ''}>${CHEV}</button></span></div>

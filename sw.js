@@ -1,6 +1,7 @@
 // オフライン対応：アプリのファイルを端末に保存し、通信がなくても動くようにする
 // ファイルを更新したら CACHE の番号を上げる
-const CACHE = 'gymlog-v0.5.0';
+const CACHE = 'gymlog-v0.6.0';
+const fresh = () => ASSETS.map((u) => new Request(u, { cache: 'reload' })); // ブラウザ側の古い控えを使わずに取り直す
 const ASSETS = [
   './',
   './index.html',
@@ -17,7 +18,7 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: 'reload' })))));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(fresh())));
 });
 
 // 新しい版への切り替えは、アプリを開いた直後に app.js から頼まれた時だけ行う
@@ -43,7 +44,7 @@ self.addEventListener('fetch', (e) => {
       if (cached) return cached;
       // 同じ公開先の別アプリにキャッシュを消された時は、全ファイルを入れ直す。一覧にないファイル（favicon.ico など）では行わない
       const url = req.url.split(/[?#]/)[0];
-      if (req.mode === 'navigate' || ASSETS.some((a) => new URL(a, self.registration.scope).href === url)) e.waitUntil(cache.addAll(ASSETS).catch(() => {}));
+      if (req.mode === 'navigate' || ASSETS.some((a) => new URL(a, self.registration.scope).href === url)) e.waitUntil(cache.addAll(fresh()).catch(() => {}));
       return fetch(req);
     })
   );

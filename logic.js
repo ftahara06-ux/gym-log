@@ -111,6 +111,7 @@ const HEAVY = ['ch_bench', 'ch_smith', 'ch_smithinc', 'ch_machine', 'ch_incm', '
 const isLight = (e) => !!stimOf(e)[4] || /ダンベル/.test(e.eq || '');
 
 // 全身の日に、1つの部位から選ぶ種目数の上限。準備と休憩が短い種目の多い脚に偏るのを防ぐ
+const DAY_CAP = 12; // 1回に、1つの筋肉へ入れる有効セット数の上限
 const FULL_CAP = { leg: 2, chest: 2, back: 2, shoulder: 1, bi: 1, tri: 1, abs: 1 };
 const FULL_CAP_LONG = { leg: 3, chest: 2, back: 3, shoulder: 2, bi: 1, tri: 1, abs: 1 }; // 90分の時
 
@@ -184,7 +185,10 @@ function generate(shuffle) {
   const luck = {};
   let restCap = 999;
   // デッドリフトは背中の種目だが、脚とお尻も大きく使うので、下半身の日にも候補に入れる
-  const inParts = (e) => parts.includes(e.part) || (e.id === 'bk_dead' && parts.includes('leg'));
+  // 翌日に脚を鍛えることが多い上半身の日には入れない。肩の後ろは引く動きなので、引く日の候補に加える
+  const inParts = (e) => (e.id === 'bk_dead' && split === 'upper' ? false : parts.includes(e.part) || (e.id === 'bk_dead' && parts.includes('leg')) || (split === 'pull' && e.pat === 'rear'));
+  // デッドリフトは回復に時間がかかるので、週1回くらいになるようにする
+  const deadDone = D.sessions.some((s) => inDays(s.start, 7) && s.items.some((i) => i.ex === 'bk_dead' && doneSets(i).length));
   const cap = split === 'full' ? (st.time >= 90 ? FULL_CAP_LONG : FULL_CAP) : null;
   const countOf = (p) => items.filter((i) => getEx(i.ex).part === p).length;
   // 前回、背中を「上から引く」「前から引く」の片方だけにしていたら、今回はもう片方を優先する
@@ -193,11 +197,11 @@ function generate(shuffle) {
     return l && l.size === 1 ? [...l][0] : '';
   })();
   // 直近7日間に、その部位の種目を一度も行っていない部位（二頭のように、背中の種目で間接的に使うだけの部位が後回しになり続けるのを防ぐ）
-  const direct = new Set(D.sessions.filter((s) => daysAgo(s.start) < 7).flatMap((s) => s.items.filter((i) => doneSets(i).length).map((i) => getEx(i.ex, i.name).part)));
+  const direct = new Set(D.sessions.filter((s) => inDays(s.start, 7)).flatMap((s) => s.items.filter((i) => doneSets(i).length).map((i) => getEx(i.ex, i.name).part)));
   let coreStage = true;
   const pool = allEx().filter((e) => inParts(e) && !exSet(e.id).hide && !(st.level === 'beg' && stimOf(e)[0] > 2));
   pool.forEach((e) => { luck[e.id] = shuffle ? 0.6 + Math.random() * 0.8 : 1; });
-  const recent = new Set(D.sessions.filter((s) => daysAgo(s.start) <= 28).flatMap((s) => s.items.map((i) => i.ex)));
+  const recent = new Set(D.sessions.filter((s) => inDays(s.start, 29)).flatMap((s) => s.items.map((i) => i.ex)));
 
   // n セット行った時の、筋肉ごとの伸びしろの合計。セット数が増えるほど、1セットの効果は小さくなる
   const gain = (e, n) => Object.entries(stimOf(e)[3]).reduce((a, [m, c]) => {
@@ -214,18 +218,21 @@ function generate(shuffle) {
     if (st.level === 'beg' && s[0] === 2) q *= 0.6;
     if (st.level === 'adv' && s[0] >= 2) q *= 1.12;      // フリーウエイトも使いたい人向けの調整
     if (st.goal === 'power') q *= !e.main ? 0.6 : isLight(e) ? 0.8 : s[0] === 3 ? 1.35 : 1.1;
+    if (e.id === 'bk_dead' && deadDone) q *= 0.4;
     if (st.goal === 'power' && e.id === 'bk_dead') q *= 1.45;   // 重さを伸ばす目的では、スクワット・ベンチプレスと並ぶ主役
     if (st.goal === 'fit' && e.main) q *= 1.15;          // 一度に多くの筋肉を使える種目
     if (recent.has(e.id)) q *= 1.08;                     // 続けて行うと、重さの伸びを追いやすい
     if (items.some((i) => { const x = getEx(i.ex); return x.pat === e.pat && (x.part === e.part || e.pat === 'hinge'); })) q *= e.main ? 0.4 : 0.2;
     if (items.some((i) => { const x = getEx(i.ex); return x.pat !== e.pat && FAMILY[x.pat] && FAMILY[x.pat] === FAMILY[e.pat]; })) q *= 0.6;
     if (cap) q *= 0.75 ** countOf(e.part);               // 全身の日は、同じ部位が続くほど点数を下げる
-    if (direct.size && !direct.has(parts.includes(e.part) ? e.part : 'leg')) q *= 1.3;
+    if (direct.size && !direct.has(parts.includes(e.part) || e.id !== 'bk_dead' ? e.part : 'leg')) q *= 1.3;
     if (coreStage && e.pat === backPats) q *= 0.7;
     if (split === 'push' && e.pat === 'rear') q *= 0.4;            // 肩の後ろは引く動き
     if (HEAVY_BACK.includes(e.id) && !(st.goal === 'power' && e.id === 'lg_squat')) q *= 0.6 ** items.filter((i) => HEAVY_BACK.includes(i.ex)).length;
     return q;
   };
+  // 1回に、1つの筋肉へ入れる有効セット数の上限を超えるか（超えた分は、上乗せの効果が見えにくい）
+  const over = (e, n) => Object.entries(stimOf(e)[3]).some(([m, c]) => c >= 1 && (today[m] || 0) + c * n > DAY_CAP);
   const best = (cand, n) => {
     let top = null;
     cand.forEach((e) => {
@@ -234,6 +241,7 @@ function generate(shuffle) {
       const base = scheme(e);
       if (e.main) base.rest = Math.min(base.rest, restCap);
       for (let k = Math.min(n, base.n); k >= Math.min(2, base.n); k--) {
+        if (over(e, k)) continue;
         const it = { ex: e.id, ...base, n: k };
         const sec = itemSec(it);
         if (sec > left) continue;
@@ -254,6 +262,8 @@ function generate(shuffle) {
   const mainSec = 3 * (40 + GOALS[st.goal].main[3]) + 100;
   // 2セットずつでも入らない時は休憩を2分までにして、背中などの抜けを防ぐ
   if (core.length * (2 * (40 + GOALS[st.goal].main[3]) + 130) > left) restCap = 120;
+  // それでも入らない短い日は、休憩をさらに短くする（高重量は休憩が大事なので2分のまま）
+  if (st.goal !== 'power' && core.length * (2 * (40 + restCap) + 80) > left) restCap = Math.max(60, Math.floor(((left - core.length * 80) / (core.length * 2) - 40) / 15) * 15);
   const n0 = core.length * mainSec > left ? 2 : 9;
   // 全部は入らない時に同じ部位ばかり抜けないよう、伸びしろの大きい動きから入れる
   const wait = core.slice();
@@ -267,7 +277,7 @@ function generate(shuffle) {
   while (items.length < 9) { const t = best(pool, 9); if (!t) break; put(t); }
   // 3. 時間が余ったら、伸びしろの大きい種目からセットを足す（1種目4セットまで）
   for (;;) {
-    const up = items.filter((i) => i.n < 4 && itemSec({ ...i, n: i.n + 1 }) - itemSec(i) <= left)
+    const up = items.filter((i) => i.n < (st.goal === 'power' && getEx(i.ex).main ? 3 : 4) && !over(getEx(i.ex), 1) && itemSec({ ...i, n: i.n + 1 }) - itemSec(i) <= left)
       .map((i) => ({ i, g: gain(getEx(i.ex), 1) / (itemSec({ ...i, n: i.n + 1 }) - itemSec(i)) })).sort((a, b) => b.g - a.g)[0];
     if (!up) break;
     left -= itemSec({ ...up.i, n: up.i.n + 1 }) - itemSec(up.i);
@@ -276,7 +286,7 @@ function generate(shuffle) {
   }
   // 並び順：重い種目を先に、ふくらはぎ・内もも・外ももは同じ部位の中で後ろに、腹は最後に（先に行った種目ほど筋力が伸びやすい）
   const small = ['calf', 'abd', 'add'];
-  const at = (e) => { const k = parts.indexOf(e.part); return k < 0 ? parts.indexOf('leg') + 0.5 : k; };
+  const at = (e) => { const k = parts.indexOf(e.part); return k >= 0 ? k : e.id === 'bk_dead' && parts.includes('leg') ? parts.indexOf('leg') + 0.5 : parts.length; };
   const rank = (i) => { const e = getEx(i.ex); return (e.part === 'abs' ? 100 : 0) + (e.main ? 0 : 20) + at(e) + (small.includes(e.pat) ? 0.7 : 0); };
   items.sort((a, b) => rank(a) - rank(b));
   if (cardio) {
@@ -285,5 +295,5 @@ function generate(shuffle) {
     if (e) items.push({ ex: e.id, ...scheme(e), min: cardio });
   }
   const name = split === 'pick' ? parts.map((p) => PARTS[p].replace(/（.*/, '')).join('・') : SPLITS[split].name.replace(/（.*/, '');
-  return { name, items };
+  return { name, items, short: st.time - menuMin(items) >= 10 };
 }
